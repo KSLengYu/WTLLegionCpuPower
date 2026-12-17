@@ -53,6 +53,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 
 extern "C" {
@@ -78,12 +79,20 @@ IOMemoryMap *gMchMap;
 volatile uint32_t *gMchPl;  // MCHBAR + 0x59A0
 uint64_t gMchOriginal;
 bool gMchSaved;
-int gHwpApplied, gPlApplied, gHwpCheck = 60, gEppApplied = -1;
-uint32_t gRewrites, gHwpPasses, gHwpLastPass;
+using CpuToProcessorFn = void *(*)(int);
+using ThreadBindFn = void *(*)(void *);
+
+int gHwpApplied, gPlApplied, gHwpCheck = 0, gEppApplied = -1;
+uint32_t gRewrites, gHwpPasses, gHwpLastPass, gBindMisses;
+CpuToProcessorFn gCpuToProcessor;
+ThreadBindFn gThreadBind;
+volatile int *gRealNcpus;
+void *const *gCpuDataPtr;
+bool gUseBind;
 IOACPIPlatformDevice *gGzfd;
 int gFanApplied, gFanRpm1, gFanRpm2, gFanState = -1, gFanHot, gFanCool, gFanRescue, gCurveTouched;
 unsigned gTicks;
-int gSched = 1, gSchedApplied;
+int gSched = 0, gSchedApplied;
 uint64_t gMaskFav, gMaskP, gMaskE;
 volatile uint64_t *gPsetPreferred, *gPsetMigration;
 const char *gSchedWhy = "starting";
@@ -113,6 +122,27 @@ bool arrowLake() {
 
 struct HwpPass { int epp; uint32_t changed; };
 volatile uint8_t gHighest[64];  // HWP highest per cpu number, filled by hwpPerCpu (or highestPerCpu with hwp=0)
+
+// Preemptible per-CPU MSR pass via thread_bind; avoids global interrupt-off IPI barriers.
+void runOnAllCpus(void (*fn)(void *), void *arg) {
+    if (!gUseBind) {
+        mp_rendezvous_no_intrs(fn, arg);
+        return;
+    }
+    int ncpus = *gRealNcpus;
+    if (ncpus < 1) ncpus = 1;
+    if (ncpus > (int)kMaxCpus) ncpus = (int)kMaxCpus;
+    for (int c = 0; c < ncpus; ++c) {
+        if (gCpuDataPtr && !gCpuDataPtr[c]) continue;
+        void *proc = gCpuToProcessor(c);
+        if (!proc) continue;
+        gThreadBind(proc);
+        for (int tries = 0; tries < 10 && cpu_number() != c; ++tries) IOSleep(1);
+        if (cpu_number() == c) fn(arg);
+        else gBindMisses++;
+    }
+    gThreadBind(nullptr);
+}
 
 void highestPerCpu(void *) {
     bool ok = false;
@@ -368,10 +398,11 @@ void fan(int temp) {
 
 void tick(thread_call_param_t, thread_call_param_t) {
     if (!gSchedSetupDone && gCpuOk && gTicks >= 2) {
-        if (!gHwp) mp_rendezvous_no_intrs(highestPerCpu, nullptr);
+        if (!gHwp) runOnAllCpus(highestPerCpu, nullptr);
         gSchedSetupDone = schedSetup();
     }
-    if (gTicks++ % 5 == 0) fan(pkgTempC());
+    if (gTicks++ % 5 == 0 && (gFan != 0 || gFanApplied || gFanRescue || gCurveTouched || gPrevMode >= 0))
+        fan(pkgTempC());
     // sched
     if (gPsetPreferred) {
         if (gSched) {
@@ -393,7 +424,7 @@ void tick(thread_call_param_t, thread_call_param_t) {
         *gXcpmHwpEnabled = 0;
         if (due) {
             HwpPass p{gEpp, 0};
-            mp_rendezvous_no_intrs(hwpPerCpu, &p);
+            runOnAllCpus(hwpPerCpu, &p);
             gRewrites += p.changed;
             gHwpPasses++;
             gEppApplied = p.epp;
@@ -460,11 +491,11 @@ void tick(thread_call_param_t, thread_call_param_t) {
     }
     if (strncmp(gStatus, "MCHBAR power limit locked", 25) != 0)
         snprintf(gStatus, sizeof(gStatus),
-                 "cpu %s, xcpm hwp flag %s, hwp %d (rewrites %u, passes %u, check %d s), pl %d (guard %d, cap %d W, steps %u), epp %d, pkg %d C %d W, "
+                 "cpu %s, xcpm hwp flag %s, hwp %d (%s, rewrites %u, passes %u, miss %u, check %d s), pl %d (guard %d, cap %d W, steps %u), epp %d, pkg %d C %d W, "
                  "mchbar %s, "
                  "fan mode %d%s, power mode 0x%x%s, full speed %s (%d / %d rpm), sched %d (%s, favoured 0x%llx, avoid 0x%llx)",
                  gCpuOk ? "arrow lake" : "unsupported", gXcpmHwpEnabled ? (*gXcpmHwpEnabled ? "1" : "0") : "missing",
-                 gHwpApplied, gRewrites, gHwpPasses, gHwpCheck, gPlApplied, gGuard, gCapW, gHolds, gEpp, temp, gPkgW,
+                 gHwpApplied, gUseBind ? "bind" : "rv", gRewrites, gHwpPasses, gBindMisses, gHwpCheck, gPlApplied, gGuard, gCapW, gHolds, gEpp, temp, gPkgW,
                  gMchPl ? "mapped" : "not mapped", gFan, gFanRescue ? " (hot: full)" : "", gPowerMode,
                  (gFan && gPowerMode >= 0 && gPowerMode != 0xFF) ? " (custom needs AC)" : "",
                  gFanState < 0 ? "unknown" : (gFanState ? "on" : "off"), gFanRpm1,
@@ -525,7 +556,13 @@ void pluginStart() {
     if (checkKernelArgument("-legioncpunohwp")) gHwp = 0;
     if (checkKernelArgument("-legioncpunopl")) gPl = 0;
     if (checkKernelArgument("-legioncpunofan")) gFan = 0;
+    if (checkKernelArgument("-legioncpusched")) gSched = 1;
     if (checkKernelArgument("-legioncpunosched") || !gCpuOk) gSched = 0;
+    int argHwpCheck = 0;
+    if (PE_parse_boot_argn("legioncpuhwpcheck", &argHwpCheck, sizeof(argHwpCheck)) &&
+        argHwpCheck >= 0 && argHwpCheck <= 86400) {
+        gHwpCheck = argHwpCheck;
+    }
     SYSLOG("lcp", "start, cpu %s", gCpuOk ? "Arrow Lake" : "not Arrow Lake: switches stay off");
     sysctl_register_oid(&sysctl__debug_legioncpu);
     sysctl_register_oid(&sysctl__debug_legioncpu_hwp);
@@ -547,6 +584,16 @@ void pluginStart() {
             patcher.clearError();
             gPsetArray = reinterpret_cast<void **>(patcher.solveSymbol(KernelPatcher::KernelID, "_pset_array"));
             patcher.clearError();
+            gCpuToProcessor = reinterpret_cast<CpuToProcessorFn>(patcher.solveSymbol(KernelPatcher::KernelID, "_cpu_to_processor"));
+            patcher.clearError();
+            gThreadBind = reinterpret_cast<ThreadBindFn>(patcher.solveSymbol(KernelPatcher::KernelID, "_thread_bind"));
+            patcher.clearError();
+            gRealNcpus = reinterpret_cast<volatile int *>(patcher.solveSymbol(KernelPatcher::KernelID, "_real_ncpus"));
+            patcher.clearError();
+            gCpuDataPtr = reinterpret_cast<void *const *>(patcher.solveSymbol(KernelPatcher::KernelID, "_cpu_data_ptr"));
+            patcher.clearError();
+            gUseBind = (gCpuToProcessor != nullptr && gThreadBind != nullptr && gRealNcpus != nullptr);
+            SYSLOG("lcp", "per-cpu pass mode: %s", gUseBind ? "thread_bind" : "mp_rendezvous_no_intrs");
         }
         gTick = thread_call_allocate(tick, nullptr);
         uint64_t deadline;
