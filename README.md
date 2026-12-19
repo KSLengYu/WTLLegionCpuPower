@@ -59,9 +59,9 @@ Both fixes are on at boot. They can be changed at runtime, and a reboot always r
 |---|---|
 | `debug.legioncpu.hwp` | 1 = per-core HWP requests from this plugin, 0 = back to XCPM |
 | `debug.legioncpu.pl` | 1 = MCHBAR limit follows MSR 0x610, 0 = the firmware's value |
-| `debug.legioncpu.hwpcheck` | seconds between checks of the HWP requests on all cores when nothing changed (default 60, 0 = never; since 0.4.2) |
+| `debug.legioncpu.hwpcheck` | seconds between checks of the HWP requests on all cores when nothing changed (default 0 since 0.4.3, 60 in 0.4.2) |
 | `debug.legioncpu.epp` | energy/performance hint written with hwp=1: 0 performance ... 255 power saving (default 32) |
-| `debug.legioncpu.sched` | 1 = the scheduler prefers the two favoured P-cores and avoids the E-cores, 0 = stock (see below) |
+| `debug.legioncpu.sched` | 1 = the scheduler prefers the two favoured P-cores and avoids the E-cores, 0 = stock (default 0 since 0.4.3; see below) |
 | `debug.legioncpu.guard` | 1 = heat guard (below), 0 = only the CPU's own thermal throttling |
 | `debug.legioncpu.fan` | 0 auto (firmware curve), 1 full speed, 2 custom curve, 3 low |
 | `debug.legioncpu.fancurve` | the ten points of the custom curve, fan levels 1-10, e.g. `2,2,3,4,5,6,7,8,9,10` |
@@ -107,6 +107,8 @@ Why it matters: two machines have panicked with a core that did not answer such 
 The core that panics is not the one that stopped answering, so the stacks in the report do not name the cause. What
 stalls that core is not known. 0.4.2 asks 60 times less often; whether that is enough is not known either, since it
 has only been booted, not run for hours under load.
+
+In **0.4.3**, `runOnAllCpus` switches to preemptible per-CPU `thread_bind` (falling back to `mp_rendezvous_no_intrs` if the kernel symbols are missing), defaults `hwpcheck=0` and `sched=0`, and registers `registerPrioritySleepWakeInterest` (`kIOMessageSystemHasPoweredOn`) so each S3 wake forces one HWP + MCHBAR power-limit refresh and resets `gLastEnergyTime` (verified on Legion Pro 5 `16IAX10` across 3 ACPI S3 cycles with `hwpcheck=0`: `passes` `10 -> 11 -> 12 -> 13`, 0 panics, idle `44-51 C` / `10-13 W`).
 
 If you see a freeze or a panic that names `mp_rendezvous` or `mp_kdp_enter`, set `sudo sysctl debug.legioncpu.hwp=0`
 or boot with `-legioncpunohwp`, and please say so in issue 1 with the panic report.

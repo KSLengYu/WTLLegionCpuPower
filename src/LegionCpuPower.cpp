@@ -51,6 +51,8 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
@@ -84,6 +86,9 @@ using ThreadBindFn = void *(*)(void *);
 
 int gHwpApplied, gPlApplied, gHwpCheck = 0, gEppApplied = -1;
 uint32_t gRewrites, gHwpPasses, gHwpLastPass, gBindMisses;
+IONotifier *gSleepWakeNote;
+volatile uint32_t gHwpWakePending;
+uint32_t gWakeCount;
 CpuToProcessorFn gCpuToProcessor;
 ThreadBindFn gThreadBind;
 volatile int *gRealNcpus;
@@ -396,6 +401,13 @@ void fan(int temp) {
     if (wmae(0x11, 0x04030002, 0, &v)) gFanRpm2 = (int)v;
 }
 
+IOReturn sleepWakeHandler(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
+    if (messageType == kIOMessageSystemHasPoweredOn) {
+        __atomic_store_n(&gHwpWakePending, 1u, __ATOMIC_RELEASE);
+    }
+    return kIOReturnSuccess;
+}
+
 void tick(thread_call_param_t, thread_call_param_t) {
     if (!gSchedSetupDone && gCpuOk && gTicks >= 2) {
         if (!gHwp) runOnAllCpus(highestPerCpu, nullptr);
@@ -415,16 +427,20 @@ void tick(thread_call_param_t, thread_call_param_t) {
             gSchedApplied = 0;
         }
     }
+    const bool wakeDue = __atomic_exchange_n(&gHwpWakePending, 0u, __ATOMIC_ACQ_REL) != 0;
     // hwp
     if (gHwp && gXcpmHwpEnabled) {
         // a pass stops every CPU with interrupts off, so run one only when something can have changed (I-116):
         // the first ten ticks, XCPM's flag back on, a new EPP, or every hwpcheck seconds
-        bool due = !gHwpApplied || gTicks <= 10 || *gXcpmHwpEnabled || gEpp != gEppApplied ||
+        bool due = wakeDue || !gHwpApplied || gTicks <= 10 || *gXcpmHwpEnabled || gEpp != gEppApplied ||
                    (gHwpCheck > 0 && gTicks - gHwpLastPass >= (uint32_t)gHwpCheck);
         *gXcpmHwpEnabled = 0;
         if (due) {
             HwpPass p{gEpp, 0};
             runOnAllCpus(hwpPerCpu, &p);
+            if (wakeDue) {
+                SYSLOG("lcp", "wake #%u: HWP refreshed (%u rewrites)", ++gWakeCount, p.changed);
+            }
             gRewrites += p.changed;
             gHwpPasses++;
             gEppApplied = p.epp;
@@ -440,6 +456,7 @@ void tick(thread_call_param_t, thread_call_param_t) {
     uint64_t unit = rdmsr64(kMsrRaplUnit), nowAbs, ns;
     uint32_t energy = (uint32_t)rdmsr64(kMsrPkgEnergy);
     clock_get_uptime(&nowAbs);
+    if (wakeDue) gLastEnergyTime = 0;
     if (gLastEnergyTime) {
         absolutetime_to_nanoseconds(nowAbs - gLastEnergyTime, &ns);
         uint64_t uj = ((uint64_t)(energy - gLastEnergy) * 1000000ULL) >> ((unit >> 8) & 0x1F);
@@ -481,7 +498,13 @@ void tick(thread_call_param_t, thread_call_param_t) {
                 if (((want >> 32) & 0x7FFF) > cap) want = (want & ~(0x7FFFULL << 32)) | (cap << 32);
             }
             uint64_t cur = ((uint64_t)gMchPl[1] << 32) | gMchPl[0];
-            if (cur != want) writeMch(want);
+            if (cur != want) {
+                writeMch(want);
+                if (wakeDue) {
+                    SYSLOG("lcp", "wake: MCHBAR PL refreshed (0x%llx -> 0x%llx)",
+                           (unsigned long long)cur, (unsigned long long)want);
+                }
+            }
             gPlApplied = 1;
         }
     }
@@ -594,6 +617,10 @@ void pluginStart() {
             patcher.clearError();
             gUseBind = (gCpuToProcessor != nullptr && gThreadBind != nullptr && gRealNcpus != nullptr);
             SYSLOG("lcp", "per-cpu pass mode: %s", gUseBind ? "thread_bind" : "mp_rendezvous_no_intrs");
+            if (!gSleepWakeNote) {
+                gSleepWakeNote = registerPrioritySleepWakeInterest(sleepWakeHandler, nullptr, nullptr);
+                SYSLOG("lcp", "sleep/wake notifier: %p", gSleepWakeNote);
+            }
         }
         gTick = thread_call_allocate(tick, nullptr);
         uint64_t deadline;
